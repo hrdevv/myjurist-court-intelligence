@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { isReviewRole } from "@/lib/claim-access";
 import type {
   AIClaim,
   AnchorStatus,
@@ -20,6 +21,10 @@ type SupabaseLike = {
   // repo; use a narrow compatibility shim for newly-added claim tables.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   from: (table: string) => any;
+  rpc: (
+    functionName: string,
+    args: Record<string, unknown>,
+  ) => PromiseLike<{ data: unknown; error: unknown }>;
 };
 
 async function requireReviewRole(db: SupabaseLike, userId: string): Promise<void> {
@@ -30,7 +35,10 @@ async function requireReviewRole(db: SupabaseLike, userId: string): Promise<void
     .in("role", ["lawyer", "paralegal", "reviewer"])
     .limit(1);
 
-  if (error || !data?.length) {
+  if (
+    error ||
+    !data?.some((row: { role: string }) => isReviewRole(row.role))
+  ) {
     throw new Response("Forbidden", { status: 403 });
   }
 }
@@ -43,9 +51,24 @@ type ClaimRow = {
   confidence: string;
   support: string;
   review_status: string;
-  reviewer_note: string | null;
+  reviewer_note?: string | null;
   warning: string | null;
 };
+
+type ReviewNoteRow = { claim_id: string; reviewer_note: string | null };
+
+async function loadReviewNotes(
+  db: SupabaseLike,
+  claimIds: string[],
+): Promise<Map<string, string | null>> {
+  if (claimIds.length === 0) return new Map();
+  const { data, error } = await db.rpc("get_claim_review_notes", {
+    _claim_ids: claimIds,
+  });
+  if (error) throw error;
+  const rows = Array.isArray(data) ? (data as ReviewNoteRow[]) : [];
+  return new Map(rows.map((row) => [row.claim_id, row.reviewer_note]));
+}
 
 export interface ClaimAnchorRow {
   claim_id: string;
@@ -149,7 +172,7 @@ export const listClaimsBySession = createServerFn({ method: "GET" })
     const { data: rows, error } = await db
       .from("claims")
       .select(
-        "id, session_id, type, text, confidence, support, review_status, reviewer_note, warning",
+        "id, session_id, type, text, confidence, support, review_status, warning",
       )
       .eq("session_id", data.sessionId)
       .order("created_at", { ascending: true });
@@ -171,19 +194,26 @@ export const listReviewClaims = createServerFn({ method: "GET" })
     const { data: rows, error } = await db
       .from("claims")
       .select(
-        "id, session_id, type, text, confidence, support, review_status, reviewer_note, warning, sessions!inner(title)",
+        "id, session_id, type, text, confidence, support, review_status, warning, sessions!inner(title)",
       )
       .order("created_at", { ascending: false });
     if (error) throw error;
 
     const claimRows = (rows ?? []) as (ClaimRow & { sessions?: { title?: string } })[];
+    const reviewNotes = await loadReviewNotes(
+      db,
+      claimRows.map((row) => row.id),
+    );
     const anchorsByClaim = await loadAnchors(
       db,
       claimRows.map((row) => row.id),
     );
     return claimRows.map(
       (row): ReviewClaim => ({
-        ...asClaim(row, anchorsByClaim.get(row.id) ?? []),
+        ...asClaim(
+          { ...row, reviewer_note: reviewNotes.get(row.id) ?? null },
+          anchorsByClaim.get(row.id) ?? [],
+        ),
         sessionId: row.session_id,
         sessionTitle: row.sessions?.title ?? "Session",
       }),
@@ -215,10 +245,12 @@ export const updateClaimReview = createServerFn({ method: "POST" })
       })
       .eq("id", data.claimId)
       .select(
-        "id, session_id, type, text, confidence, support, review_status, reviewer_note, warning",
+        "id, session_id, type, text, confidence, support, review_status, warning",
       )
       .single();
     if (error) throw error;
+
+    const reviewNotes = await loadReviewNotes(db, [data.claimId]);
 
     const { data: sessionRow } = await db
       .from("sessions")
@@ -239,7 +271,13 @@ export const updateClaimReview = createServerFn({ method: "POST" })
     });
 
     const anchorsByClaim = await loadAnchors(db, [data.claimId]);
-    return asClaim(updated as ClaimRow, anchorsByClaim.get(data.claimId) ?? []);
+    return asClaim(
+      {
+        ...(updated as ClaimRow),
+        reviewer_note: reviewNotes.get(data.claimId) ?? null,
+      },
+      anchorsByClaim.get(data.claimId) ?? [],
+    );
   });
 
 export interface ClaimDetail {
@@ -260,13 +298,15 @@ export const getClaimDetail = createServerFn({ method: "GET" })
     const { data: row, error } = await db
       .from("claims")
       .select(
-        "id, session_id, type, text, confidence, support, review_status, reviewer_note, warning",
+        "id, session_id, type, text, confidence, support, review_status, warning",
       )
       .eq("id", data.claimId)
       .eq("session_id", data.sessionId)
       .maybeSingle();
     if (error) throw error;
     if (!row) return null;
+
+    const reviewNotes = await loadReviewNotes(db, [data.claimId]);
 
     const { data: anchorRows, error: anchorError } = await db
       .from("claim_anchors")
@@ -287,7 +327,13 @@ export const getClaimDetail = createServerFn({ method: "GET" })
     const anchorsByClaim = await loadAnchors(db, [data.claimId]);
     return {
       claim: {
-        ...asClaim(row as ClaimRow, anchorsByClaim.get(data.claimId) ?? []),
+        ...asClaim(
+          {
+            ...(row as ClaimRow),
+            reviewer_note: reviewNotes.get(data.claimId) ?? null,
+          },
+          anchorsByClaim.get(data.claimId) ?? [],
+        ),
         sessionId: data.sessionId,
       },
       anchors: (anchorRows ?? []) as ClaimAnchorRow[],

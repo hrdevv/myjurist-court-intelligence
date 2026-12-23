@@ -513,6 +513,13 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      get_claim_review_notes: {
+        Args: { _claim_ids: string[] }
+        Returns: {
+          claim_id: string
+          reviewer_note: string
+        }[]
+      }
       has_review_role: { Args: { _user_id: string }; Returns: boolean }
     }
     Enums: {
